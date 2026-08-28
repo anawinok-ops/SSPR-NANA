@@ -41,9 +41,11 @@
         // Only ever redirect to the known FortiGate host — never trust an
         // arbitrary external URL passed in the query string (open redirect).
         if (Object.prototype.hasOwnProperty.call(ALLOWED_REDIRECT_HOSTS, parsed.hostname)) {
-          // Enforce HTTP protocol and port 1000 for FortiGate authentication
-          parsed.protocol = 'http:';
-          parsed.port = '1000';
+          // Enforce the protocol/port configured for this FortiGate host
+          // (per-site captive portal ports vary — do not assume 1000).
+          const target = new URL(ALLOWED_REDIRECT_HOSTS[parsed.hostname]);
+          parsed.protocol = target.protocol;
+          parsed.port = target.port;
           return parsed.href;
         }
       }
@@ -112,6 +114,7 @@
         'ระบบได้ส่งรหัส OTP ไปยังอีเมลที่ลงทะเบียนไว้แล้ว รบกวนตรวจสอบรหัส OTP ที่อีเมลของท่าน',
         'success'
       );
+      panelIdentify.hidden = true;
       panelVerify.hidden = false;
       panelVerify.classList.remove('panel-reveal');
       // retrigger reveal animation

@@ -18,7 +18,7 @@ const { execFile } = require('child_process');
 
 const express = require('express');
 const helmet = require('helmet');
-const rateLimit = require('express-rate-limit');
+const { rateLimit, ipKeyGenerator } = require('express-rate-limit');
 const nodemailer = require('nodemailer');
 
 // ---------------------------------------------------------------------------
@@ -54,7 +54,7 @@ for (const key of REQUIRED_KEYS) {
 }
 
 function parseRedirectHosts(rawHosts) {
-  const map = { '172.15.0.1': 'http://172.15.0.1:1000/' };
+  const map = {};
   if (!rawHosts) return map;
   const parts = String(rawHosts).split(',');
   for (const part of parts) {
@@ -94,11 +94,29 @@ app.get('/config.js', (req, res) => {
 });
 
 // Rate limiting: protect identify + verify endpoints against brute force
+//
+// express-rate-limit's default keyGenerator validates req.ip as a bare IP and
+// throws when it isn't one. Behind the IIS/ARR reverse proxy in front of this
+// app, the forwarded client address for IPv6 loopback arrives as
+// "[::1]:PORT" (bracketed, with port) instead of a bare IP, which fails that
+// validation on every request. Strip the port/brackets ourselves instead of
+// relying on the library's default.
+function rateLimitKey(req) {
+  const raw = req.ip || req.socket.remoteAddress || '';
+  const bracketed = raw.match(/^\[(.+)\]:\d+$/);
+  const ipv4WithPort = raw.match(/^(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}):\d+$/);
+  const cleaned = bracketed ? bracketed[1] : (ipv4WithPort ? ipv4WithPort[1] : raw);
+  // ipKeyGenerator() collapses IPv6 addresses to a /64 prefix so rotating
+  // privacy-extension addresses within the same subnet can't bypass limits.
+  return ipKeyGenerator(cleaned);
+}
+
 const identifyLimiter = rateLimit({
   windowMs: 15 * 60 * 1000, // 15 minutes
   max: 10,
   standardHeaders: true,
   legacyHeaders: false,
+  keyGenerator: rateLimitKey,
   message: { success: false, message: 'มีการร้องขอมากเกินไป กรุณาลองใหม่ภายหลัง' },
 });
 
@@ -107,6 +125,7 @@ const verifyLimiter = rateLimit({
   max: 15,
   standardHeaders: true,
   legacyHeaders: false,
+  keyGenerator: rateLimitKey,
   message: { success: false, message: 'มีการร้องขอมากเกินไป กรุณาลองใหม่ภายหลัง' },
 });
 
@@ -157,7 +176,11 @@ function runPowerShellScript(scriptPath, args) {
       '-File', scriptPath,
       ...args,
     ];
-    execFile('powershell.exe', psArgs, { timeout: 20000 }, (error, stdout, stderr) => {
+    // 60s, not 20s: under concurrent load, PowerShell + RSAT AD-module
+    // startup cost queues badly on low-vCPU hosts (measured ~90s avg / 114s
+    // max per lookup at 50 concurrent requests on a 2-vCPU VM) — a short
+    // timeout turns slow-but-successful lookups into false failures.
+    execFile('powershell.exe', psArgs, { timeout: 60000 }, (error, stdout, stderr) => {
       if (error) {
         return reject(new Error(stderr || error.message));
       }
@@ -208,6 +231,10 @@ function resetAdPassword(samAccountName, newPassword) {
 // ---------------------------------------------------------------------------
 // Mailer
 // ---------------------------------------------------------------------------
+// Pooled + rate-limited: without this, nodemailer opens a brand-new SMTP
+// connection to Gmail per email, and a burst of concurrent OTP requests
+// (e.g. many users resetting around the same time) can hit Gmail's
+// concurrent-connection throttling and start failing/bouncing.
 const transporter = nodemailer.createTransport({
   host: CONFIG.SMTP_HOST,
   port: Number(CONFIG.SMTP_PORT),
@@ -219,6 +246,11 @@ const transporter = nodemailer.createTransport({
   connectionTimeout: 5000, // 5s connection timeout
   greetingTimeout: 5000,   // 5s greeting timeout
   socketTimeout: 10000,    // 10s socket activity timeout
+  pool: true,
+  maxConnections: 5,
+  maxMessages: 100,
+  rateDelta: 1000,
+  rateLimit: 5, // at most 5 messages/sec across the pool
 });
 
 // Verify SMTP connection at startup (non-blocking diagnostic check)
@@ -278,7 +310,6 @@ async function sendOtpEmail(toEmail, displayName, otp, maxRetries = 3) {
     html: htmlContent,
     encoding: 'utf-8',
     headers: {
-      'Content-Type': 'text/html; charset=UTF-8',
       'X-Mailer': 'Mahajak-AD-SSPR',
     },
   };
