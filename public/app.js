@@ -41,8 +41,10 @@
         // Only ever redirect to the known FortiGate host — never trust an
         // arbitrary external URL passed in the query string (open redirect).
         if (Object.prototype.hasOwnProperty.call(ALLOWED_REDIRECT_HOSTS, parsed.hostname)) {
-          // Enforce the protocol/port configured for this FortiGate host
-          // (per-site captive portal ports vary — do not assume 1000).
+          // Preserve the original return URL's path/query (it carries the
+          // FortiGate captive-portal session's magic token) and only
+          // normalize protocol/port from the per-host config — per-site
+          // captive portal ports vary — do not assume 1000.
           const target = new URL(ALLOWED_REDIRECT_HOSTS[parsed.hostname]);
           parsed.protocol = target.protocol;
           parsed.port = target.port;

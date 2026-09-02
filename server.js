@@ -35,6 +35,14 @@ const CONFIG = {
   AD_USERNAME: process.env.AD_USERNAME,
   AD_PASSWORD: process.env.AD_PASSWORD,
   AD_DOMAIN: process.env.AD_DOMAIN,
+  // Cross-site mirror (e.g. NANA <-> RAM): same person, separate unrelated
+  // AD forests. When set, identify/reset checks both sides and keeps them
+  // in sync; when absent, behaves exactly like a single-site deployment.
+  REMOTE_AD_URL: process.env.REMOTE_AD_URL,
+  REMOTE_AD_BASE_DN: process.env.REMOTE_AD_BASE_DN,
+  REMOTE_AD_USERNAME: process.env.REMOTE_AD_USERNAME,
+  REMOTE_AD_PASSWORD: process.env.REMOTE_AD_PASSWORD,
+  SSPR_OU_NAME: process.env.SSPR_OU_NAME || 'OU=SSPR User',
   SMTP_HOST: process.env.SMTP_HOST,
   SMTP_PORT: process.env.SMTP_PORT || 587,
   SMTP_USER: process.env.SMTP_USER,
@@ -51,6 +59,27 @@ for (const key of REQUIRED_KEYS) {
     console.error(`[FATAL] Missing required config: ${key}. Check .env or environment variables.`);
     process.exit(1);
   }
+}
+
+const LOCAL_AD = {
+  adUrl: CONFIG.AD_URL,
+  baseDn: CONFIG.AD_BASE_DN,
+  bindUser: CONFIG.AD_USERNAME,
+  bindPassword: CONFIG.AD_PASSWORD,
+};
+
+const REMOTE_AD_ENABLED = !!(CONFIG.REMOTE_AD_URL && CONFIG.REMOTE_AD_BASE_DN && CONFIG.REMOTE_AD_USERNAME && CONFIG.REMOTE_AD_PASSWORD);
+const REMOTE_AD = REMOTE_AD_ENABLED ? {
+  adUrl: CONFIG.REMOTE_AD_URL,
+  baseDn: CONFIG.REMOTE_AD_BASE_DN,
+  bindUser: CONFIG.REMOTE_AD_USERNAME,
+  bindPassword: CONFIG.REMOTE_AD_PASSWORD,
+} : null;
+
+if (REMOTE_AD_ENABLED) {
+  console.log('[CROSS-SITE] Remote AD mirror enabled:', CONFIG.REMOTE_AD_URL);
+} else {
+  console.log('[CROSS-SITE] Remote AD mirror not configured — single-site mode.');
 }
 
 function parseRedirectHosts(rawHosts) {
@@ -205,27 +234,47 @@ function runPowerShellScript(scriptPath, args) {
   });
 }
 
-function lookupAdUser(identifier) {
+function lookupAdUserOn(identifier, ad) {
   const scriptPath = path.join(__dirname, 'scripts', 'ad-lookup.ps1');
   return runPowerShellScript(scriptPath, [
     '-Identifier', identifier,
-    '-AdUrl', CONFIG.AD_URL,
-    '-BaseDn', CONFIG.AD_BASE_DN,
-    '-BindUser', CONFIG.AD_USERNAME,
-    '-BindPassword', CONFIG.AD_PASSWORD,
+    '-AdUrl', ad.adUrl,
+    '-BaseDn', ad.baseDn,
+    '-BindUser', ad.bindUser,
+    '-BindPassword', ad.bindPassword,
   ]);
 }
 
-function resetAdPassword(samAccountName, newPassword) {
+function resetAdPasswordOn(samAccountName, newPassword, ad) {
   const scriptPath = path.join(__dirname, 'scripts', 'reset-password.ps1');
   return runPowerShellScript(scriptPath, [
     '-SamAccountName', samAccountName,
     '-NewPassword', newPassword,
-    '-AdUrl', CONFIG.AD_URL,
-    '-BaseDn', CONFIG.AD_BASE_DN,
-    '-BindUser', CONFIG.AD_USERNAME,
-    '-BindPassword', CONFIG.AD_PASSWORD,
+    '-AdUrl', ad.adUrl,
+    '-BaseDn', ad.baseDn,
+    '-BindUser', ad.bindUser,
+    '-BindPassword', ad.bindPassword,
   ]);
+}
+
+// Creates the mirror account on `ad` (the side that was missing it), copying
+// display name/email from the side that already has it, with the password
+// the user just chose. Idempotent — safe to call if the mirror already
+// exists (e.g. a retry after a partial failure).
+function provisionMirrorUser({ samAccountName, password, displayName, email, ad }) {
+  const scriptPath = path.join(__dirname, 'scripts', 'provision-mirror-user.ps1');
+  const args = [
+    '-SamAccountName', samAccountName,
+    '-Password', password,
+    '-AdUrl', ad.adUrl,
+    '-BaseDn', ad.baseDn,
+    '-BindUser', ad.bindUser,
+    '-BindPassword', ad.bindPassword,
+    '-OuName', CONFIG.SSPR_OU_NAME,
+  ];
+  if (displayName) args.push('-DisplayName', displayName);
+  if (email) args.push('-Email', email);
+  return runPowerShellScript(scriptPath, args);
 }
 
 // ---------------------------------------------------------------------------
@@ -382,32 +431,42 @@ app.post('/api/identify', identifyLimiter, async (req, res) => {
   }
 
   try {
-    const adResult = await lookupAdUser(value);
+    const [localResult, remoteResult] = await Promise.all([
+      lookupAdUserOn(value, LOCAL_AD),
+      REMOTE_AD_ENABLED ? lookupAdUserOn(value, REMOTE_AD) : Promise.resolve({ found: false }),
+    ]);
+
+    const localFound = !!(localResult && localResult.found && localResult.email);
+    const remoteFound = !!(remoteResult && remoteResult.found && remoteResult.email);
 
     auditLog({
       action: 'identify',
       input: value,
-      found: !!(adResult && adResult.found),
+      foundLocal: localFound,
+      foundRemote: remoteFound,
       ip: clientIp,
     });
 
-    if (!adResult || !adResult.found || !adResult.email) {
+    if (!localFound && !remoteFound) {
       // Do not reveal whether the account exists
       return res.json(genericResponse);
     }
+
+    // Prefer the local record for OTP delivery/display when both exist;
+    // otherwise use whichever side actually has the account.
+    const primary = localFound ? localResult : remoteResult;
 
     const otp = generateOtp();
     const key = value.toLowerCase();
     otpStore.set(key, {
       otp,
-      samAccountName: adResult.samAccountName,
-      email: adResult.email,
-      displayName: adResult.displayName,
+      local: localFound ? { found: true, samAccountName: localResult.samAccountName, email: localResult.email, displayName: localResult.displayName } : { found: false },
+      remote: remoteFound ? { found: true, samAccountName: remoteResult.samAccountName, email: remoteResult.email, displayName: remoteResult.displayName } : { found: false },
       expiresAt: Date.now() + OTP_TTL_MS,
       attempts: 0,
     });
 
-    await sendOtpEmail(adResult.email, adResult.displayName, otp);
+    await sendOtpEmail(primary.email, primary.displayName, otp);
 
     return res.json(genericResponse);
   } catch (err) {
@@ -464,41 +523,66 @@ app.post('/api/verify-otp', verifyLimiter, async (req, res) => {
     return res.status(400).json({ success: false, message: 'ท่านกรอกรหัส OTP ไม่ถูกต้อง' });
   }
 
-  try {
-    const resetResult = await resetAdPassword(entry.samAccountName, newPassword);
+  otpStore.delete(key);
 
-    otpStore.delete(key);
+  // Local side: reset if the account already exists there, otherwise
+  // provision a mirror (copying attrs from whichever side does have it).
+  const sourceForLocal = entry.remote && entry.remote.found ? entry.remote : entry.local;
+  const localAction = entry.local.found
+    ? resetAdPasswordOn(entry.local.samAccountName, newPassword, LOCAL_AD).then((r) => ({ side: 'local', op: 'reset', samAccountName: entry.local.samAccountName, result: r }))
+    : provisionMirrorUser({
+        samAccountName: sourceForLocal.samAccountName,
+        password: newPassword,
+        displayName: sourceForLocal.displayName,
+        email: sourceForLocal.email,
+        ad: LOCAL_AD,
+      }).then((r) => ({ side: 'local', op: 'provision', samAccountName: sourceForLocal.samAccountName, result: r }));
 
-    if (!resetResult || !resetResult.success) {
-      auditLog({
-        action: 'reset-password',
-        samAccountName: entry.samAccountName,
-        result: 'failed',
-        detail: resetResult && resetResult.message,
-        ip: clientIp,
-      });
-      return res.status(500).json({ success: false, message: 'ไม่สามารถรีเซ็ตรหัสผ่านได้ กรุณาติดต่อฝ่าย IT' });
-    }
-
-    auditLog({
-      action: 'reset-password',
-      samAccountName: entry.samAccountName,
-      result: 'success',
-      ip: clientIp,
-    });
-
-    return res.json({ success: true, message: 'รีเซ็ตรหัสผ่านสำเร็จ' });
-  } catch (err) {
-    console.error('[reset-password error]', err.message);
-    auditLog({
-      action: 'reset-password',
-      samAccountName: entry.samAccountName,
-      result: 'error',
-      detail: err.message,
-      ip: clientIp,
-    });
-    return res.status(500).json({ success: false, message: 'เกิดข้อผิดพลาดในระบบ กรุณาติดต่อฝ่าย IT' });
+  // Remote side (only if configured for cross-site mirroring): same logic,
+  // mirrored.
+  let remoteAction = Promise.resolve(null);
+  if (REMOTE_AD_ENABLED) {
+    const sourceForRemote = entry.local.found ? entry.local : entry.remote;
+    remoteAction = entry.remote.found
+      ? resetAdPasswordOn(entry.remote.samAccountName, newPassword, REMOTE_AD).then((r) => ({ side: 'remote', op: 'reset', samAccountName: entry.remote.samAccountName, result: r }))
+      : provisionMirrorUser({
+          samAccountName: sourceForRemote.samAccountName,
+          password: newPassword,
+          displayName: sourceForRemote.displayName,
+          email: sourceForRemote.email,
+          ad: REMOTE_AD,
+        }).then((r) => ({ side: 'remote', op: 'provision', samAccountName: sourceForRemote.samAccountName, result: r }));
   }
+
+  const [localOutcome, remoteOutcome] = await Promise.allSettled([localAction, remoteAction]);
+
+  function logOutcome(outcome) {
+    if (outcome.status === 'rejected') {
+      auditLog({ action: 'reset-password', result: 'error', detail: outcome.reason && outcome.reason.message, ip: clientIp });
+      return false;
+    }
+    if (!outcome.value) return true; // remote not configured — nothing to log
+    const { side, op, samAccountName, result } = outcome.value;
+    auditLog({
+      action: 'reset-password',
+      side,
+      op,
+      samAccountName,
+      result: result && result.success ? 'success' : 'failed',
+      detail: result && result.message,
+      ip: clientIp,
+    });
+    return !!(result && result.success);
+  }
+
+  const localOk = logOutcome(localOutcome);
+  logOutcome(remoteOutcome); // best-effort — don't fail the user's own request over the remote side
+
+  if (!localOk) {
+    return res.status(500).json({ success: false, message: 'ไม่สามารถรีเซ็ตรหัสผ่านได้ กรุณาติดต่อฝ่าย IT' });
+  }
+
+  return res.json({ success: true, message: 'รีเซ็ตรหัสผ่านสำเร็จ' });
 });
 
 // Health check
